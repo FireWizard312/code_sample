@@ -1,204 +1,28 @@
+import control
 import cv2
+from helperfunctions import get_transform, get_executor, image_ui_handler, process_output, image_ui_handler
+import io
+from mobilenet_v2_tsm import MobileNetV2
 import numpy as np
 import os
-from typing import Tuple
-import io
-import tvm
-import tvm.relay
-import time
-import onnx
-import torch
-import torchvision
-import torch.onnx
 from PIL import Image, ImageOps
+import time
+import torch
+import torch.onnx
+import torchvision
+import tvm
 import tvm.contrib.graph_runtime as graph_runtime
-from mobilenet_v2_tsm import MobileNetV2
-import controlfunc
+import tvm.relay
+from typing import Tuple
+import urllib.request
 
 SOFTMAX_THRES = 0
 HISTORY_LOGIT = True
 REFINE_OUTPUT = True
-#Prepares torchvision
-def torch2tvm_module(torch_module: torch.nn.Module, torch_inputs: Tuple[torch.Tensor, ...], target):
-    torch_module.eval()
-    input_names = []
-    input_shapes = {}
-    with torch.no_grad():
-        for index, torch_input in enumerate(torch_inputs):
-            name = "i" + str(index)
-            input_names.append(name)
-            input_shapes[name] = torch_input.shape
-        buffer = io.BytesIO()
-        torch.onnx.export(torch_module, torch_inputs, buffer, input_names=input_names, output_names=["o" + str(i) for i in range(len(torch_inputs))], opset_version=10)
-        outs = torch_module(*torch_inputs)
-        buffer.seek(0, 0)
-        onnx_model = onnx.load_model(buffer)
-        from onnxsim import simplify
-        onnx_model, success = simplify(onnx_model)  # this simplifier removes conversion bugs.
-        assert success
-        relay_module, params = tvm.relay.frontend.from_onnx(onnx_model, shape=input_shapes)
-    with tvm.relay.build_config(opt_level=3):
-        graph, tvm_module, params = tvm.relay.build(relay_module, target, params=params)
-    return graph, tvm_module, params
+WINDOW_NAME = "Video Gesture Recognition"
+n_still_frame = 0
 
-
-def torch2executor(torch_module: torch.nn.Module, torch_inputs: Tuple[torch.Tensor, ...], target):
-    prefix = f"mobilenet_tsm_tvm_{target}"
-    lib_fname = f'{prefix}.tar'
-    graph_fname = f'{prefix}.json'
-    params_fname = f'{prefix}.params'
-    if os.path.exists(lib_fname) and os.path.exists(graph_fname) and os.path.exists(params_fname):
-        with open(graph_fname, 'rt') as f:
-            graph = f.read()
-        tvm_module = tvm.module.load(lib_fname)
-        params = tvm.relay.load_param_dict(bytearray(open(params_fname, 'rb').read()))
-    else:
-        graph, tvm_module, params = torch2tvm_module(torch_module, torch_inputs, target)
-        tvm_module.export_library(lib_fname)
-        with open(graph_fname, 'wt') as f:
-            f.write(graph)
-        with open(params_fname, 'wb') as f:
-            f.write(tvm.relay.save_param_dict(params))
-
-    ctx = tvm.gpu() if target.startswith('cuda') else tvm.cpu()
-    graph_module = graph_runtime.create(graph, tvm_module, ctx)
-    for pname, pvalue in params.items():
-        graph_module.set_input(pname, pvalue)
-
-    def executor(inputs: Tuple[tvm.nd.NDArray]):
-        for index, value in enumerate(inputs):
-            graph_module.set_input(index, value)
-        graph_module.run()
-        return tuple(graph_module.get_output(index) for index in range(len(inputs)))
-
-    return executor, ctx
-
-#
-def get_executor(use_gpu=True):
-    torch_module = MobileNetV2(n_class=27)
-    if not os.path.exists("mobilenetv2_jester_online.pth.tar"):  # checkpoint not downloaded
-        print('Downloading PyTorch checkpoint...')
-        import urllib.request
-        url = 'https://file.lzhu.me/projects/tsm/models/mobilenetv2_jester_online.pth.tar'
-        urllib.request.urlretrieve(url, './mobilenetv2_jester_online.pth.tar')
-    torch_module.load_state_dict(torch.load("mobilenetv2_jester_online.pth.tar"))
-    torch_inputs = (torch.rand(1, 3, 224, 224),
-                    torch.zeros([1, 3, 56, 56]),
-                    torch.zeros([1, 4, 28, 28]),
-                    torch.zeros([1, 4, 28, 28]),
-                    torch.zeros([1, 8, 14, 14]),
-                    torch.zeros([1, 8, 14, 14]),
-                    torch.zeros([1, 8, 14, 14]),
-                    torch.zeros([1, 12, 14, 14]),
-                    torch.zeros([1, 12, 14, 14]),
-                    torch.zeros([1, 20, 7, 7]),
-                    torch.zeros([1, 20, 7, 7]))
-    if use_gpu:
-        target = 'cuda'
-    else:
-        target = 'llvm -mcpu=cortex-a72 -target=armv7l-linux-gnueabihf'
-    return torch2executor(torch_module, torch_inputs, target)
-
-#Changes the width and height of the camera popup
-def transform(frame: np.ndarray):
-    # 480, 640, 3, 0 ~ 255
-    frame = cv2.resize(frame, (224, 224))  # (224, 224, 3) 0 ~ 255
-    frame = frame / 255.0  # (224, 224, 3) 0 ~ 1.0
-    frame = np.transpose(frame, axes=[2, 0, 1])  # (3, 224, 224) 0 ~ 1.0
-    frame = np.expand_dims(frame, axis=0)  # (1, 3, 480, 640) 0 ~ 1.0
-    return frame
-
-
-class GroupResize(object):
-    """ Rescales the input PIL.Image to the given 'size'.
-    'size' will be the size of the smaller edge.
-    For example, if height > width, then image will be
-    rescaled to (size * height / width, size)
-    size: size of the smaller edge
-    interpolation: Default: PIL.Image.BILINEAR
-    """
-#Scale the Pillow image from the webcam down
-    def __init__(self, size, interpolation=Image.BILINEAR):
-        self.worker = torchvision.transforms.Resize(size, interpolation)
-
-    def __call__(self, img_group):
-        return [self.worker(img) for img in img_group]
-
-
-class GroupCenterCrop(object):
-    def __init__(self, size):
-        self.worker = torchvision.transforms.CenterCrop(size)
-
-    def __call__(self, img_group):
-        return [self.worker(img) for img in img_group]
-
-
-class Stack(object):
-
-    def __init__(self, roll=False):
-        self.roll = roll
-
-    def __call__(self, img_group):
-        if img_group[0].mode == 'L':
-            return np.concatenate([np.expand_dims(x, 2) for x in img_group], axis=2)
-        elif img_group[0].mode == 'RGB':
-            if self.roll:
-                return np.concatenate([np.array(x)[:, :, ::-1] for x in img_group], axis=2)
-            else:
-                return np.concatenate(img_group, axis=2)
-
-
-class ToTorchFormatTensor(object):
-    """ Converts a PIL.Image (RGB) or numpy.ndarray (H x W x C) in the range [0, 255]
-    to a torch.FloatTensor of shape (C x H x W) in the range [0.0, 1.0] """
-
-    def __init__(self, div=True):
-        self.div = div
-
-    def __call__(self, pic):
-        if isinstance(pic, np.ndarray):
-            # handle numpy array
-            img = torch.from_numpy(pic).permute(2, 0, 1).contiguous()
-        else:
-            # handle PIL Image
-            img = torch.ByteTensor(torch.ByteStorage.from_buffer(pic.tobytes()))
-            img = img.view(pic.size[1], pic.size[0], len(pic.mode))
-            # put it from HWC to CHW format
-            # yikes, this transpose takes 80% of the loading time/CPU
-            img = img.transpose(0, 1).transpose(0, 2).contiguous()
-        return img.float().div(255) if self.div else img.float()
-
-
-class GroupNormalize(object):
-    def __init__(self, mean, std):
-        self.mean = mean
-        self.std = std
-
-    def __call__(self, tensor):
-        rep_mean = self.mean * (tensor.size()[0] // len(self.mean))
-        rep_std = self.std * (tensor.size()[0] // len(self.std))
-
-        # TODO: make efficient
-        for t, m, s in zip(tensor, rep_mean, rep_std):
-            t.sub_(m).div_(s)
-
-        return tensor
-
-#Transforms the images
-def get_transform():
-    cropping = torchvision.transforms.Compose([
-        GroupResize(256),
-        GroupCenterCrop(224),
-    ])
-    transform = torchvision.transforms.Compose([
-        cropping,
-        Stack(roll=False),
-        ToTorchFormatTensor(div=True),
-        GroupNormalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-    ])
-    return transform
-
-#list of gestures
+#List of gestures, by number and name
 categories = [
     "Doing other things",  # 0
     "Drumming Fingers",  # 1
@@ -229,47 +53,17 @@ categories = [
     "Zooming Out With Two Fingers"  # 26
 ]
 
-n_still_frame = 0
-
-def process_output(idx_, history):
-    # idx_: the output of current frame
-    # history: a list containing the history of predictions
-    if not REFINE_OUTPUT:
-        return idx_, history
-
-    max_hist_len = 20  # max history buffer
-
-    # mask out illegal action
-    if idx_ in [7, 8, 21, 22, 3]:
-        idx_ = history[-1]
-
-    # use only single no action class
-    if idx_ == 0:
-        idx_ = 2
-    
-    # history smoothing
-    if idx_ != history[-1]:
-        if not (history[-1] == history[-2]): #  and history[-2] == history[-3]):
-            idx_ = history[-1]
-    
-
-    history.append(idx_)
-    history = history[-max_hist_len:]
-
-    return history[-1], history
-
-WINDOW_NAME = 'Video Gesture Recognition'
-def main():
+if __name__ == "__main__":
     print("Open camera...")
     cap = cv2.VideoCapture(0)
     
     print(cap)
 
-    # set a lower resolution for speed up
+    #Set a lower resolution for speed up
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-    # env variables
+    #Env variables
     full_screen = False
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, 640, 480)
@@ -283,6 +77,8 @@ def main():
     transform = get_transform()
     print("Build Executor...")
     executor, ctx = get_executor()
+
+    #Creates empty array buffers for the output of the model layers, so they can carry between frames and ensure the correct shapes
     buffer = (
         tvm.nd.empty((1, 3, 56, 56), ctx=ctx),
         tvm.nd.empty((1, 4, 28, 28), ctx=ctx),
@@ -295,28 +91,37 @@ def main():
         tvm.nd.empty((1, 20, 7, 7), ctx=ctx),
         tvm.nd.empty((1, 20, 7, 7), ctx=ctx)
     )
+
+    
     gesture = 0
     history = [2]
+    #raw model output history for smoothing
     history_logit = []
-    history_timing = []
-    last_gesture = gesture
-    lastcmd = time.time()
+
+    last_cmd = time.time()
     i_frame = -1
-    headers = controlfunc.getaheader
+    headers = control.getaheader
     print("Ready!")
+
     while True:
         i_frame += 1
+        #Gets current frame from camera, skipping every other frame for better frame rate, then transform the image and runs it through the model to get the output
         _, img = cap.read()  # (480, 640, 3) 0 ~ 255
-        if i_frame % 2 == 0:  # skip every other frame to obtain a suitable frame rate
+        if i_frame % 2 == 0:
             start_time = time.time()
-            img_tran = transform([Image.fromarray(img).convert('RGB')])
+            img_tran = transform([Image.fromarray(img).convert("RGB")])
+
+            #Prepares input for TVM module, converting PyTorch tensor into TVM ndarray
             input_var = torch.autograd.Variable(img_tran.view(1, 3, img_tran.size(1), img_tran.size(2)))
             img_nd = tvm.nd.array(input_var.detach().numpy(), ctx=ctx)
+
+            #Combines current input with previous buffers for a full input, then runs the model and gets the output, checking that the output is a tvm.nd.NDArray
             inputs: Tuple[tvm.nd.NDArray] = (img_nd,) + buffer
             outputs = executor(inputs)
             feat, buffer = outputs[0], outputs[1:]
             assert isinstance(feat, tvm.nd.NDArray)
             
+            #If softmax threshold is enabled, verifies if the output is confident enough to change the current gesture, otherwise discarding current and keeping previous
             if SOFTMAX_THRES > 0:
                 feat_np = feat.asnumpy().reshape(-1)
                 feat_np -= feat_np.max()
@@ -330,90 +135,51 @@ def main():
             else:
                 idx_ = np.argmax(feat.asnumpy(), axis=1)[0]
 
+            #If history logit is enabled, adds current output to the history, for more reliable predictions, then averages the history and takes the argmax of the average as the output
             if HISTORY_LOGIT:
                 history_logit.append(feat.asnumpy())
                 history_logit = history_logit[-12:]
                 avg_logit = sum(history_logit)
                 idx_ = np.argmax(avg_logit, axis=1)[0]
 
+            #Processes the output for the current gesture and history of gestures
             gesture, history = process_output(idx_, history)
             
+            #Checks current time, if an hour has passed, refresh the Spotify API header
             current_time = time.time()
             if current_time % 3600 == 0:
-                headers = controlfunc.getaheader()
-            if gesture != last_gesture and current_time - lastcmd > 2:
+                headers = control.getaheader()
+
+            #Checks if 2 seconds have passed since the last command, and if so, checks the gesture and sends the corresponding Spotify API request, then updates last_cmd and sets LED lights accordingly
+            if current_time - last_cmd > 2:
                 match gesture:
-                    case 14:
-                            lastcmd = current_time
-                            controlfunc.pause_music()
-                            controlfunc.volume_light()
-                    case 20:
-                            lastcmd = current_time
-                            controlfunc.play_music()
-                            controlfunc.volume_light()
-                    case 10:
-                            lastcmd = current_time
-                            controlfunc.volume_down()
-                            controlfunc.volume_light()
-                    case 13:
-                            lastcmd = current_time       
-                            controlfunc.volume_up()
-                            controlfunc.volume_light()
-                    case 11:
-                            lastcmd = current_time
-                            controlfunc.previous_song()
-                            controlfunc.volume_light()
-                    case 12:
-                            lastcmd = current_time
-                            controlfunc.next_song()
-                            controlfunc.volume_light()
+                    case 14: #Stop sign gesture
+                            control.pause_music(headers)
+                    case 20: #Thumbs up gesture
+                            control.play_music(headers)
+                    case 10: #Sliding two fingers up gesture
+                            control.volume_down(headers)
+                    case 13: #Sliding two fingers down gesture
+                            control.volume_up(headers)
+                    case 11: #Sliding two fingers left gesture
+                            control.previous_song(headers)
+                    case 12: #Sliding two fingers right gesture
+                            control.next_song(headers)
                     case _:
                             pass
-                last_gesture = gesture
+                    
+                last_cmd = current_time
+                control.volume_light()
+
             current_time = current_time - start_time
 
-        img = cv2.resize(img, (640, 480))
-        img = img[:, ::-1]
-        height, width, _ = img.shape
-        label = np.zeros([height // 10, width, 3]).astype('uint8') + 255
-
-        cv2.putText(label, 'Prediction: ' + categories[idx],
-                    (0, int(height / 16)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7, (0, 0, 0), 2)
-        cv2.putText(label, '{:.1f} Vid/s'.format(1 / current_time),
-                    (width - 170, int(height / 16)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7, (0, 0, 0), 2)
-
-        img = np.concatenate((img, label), axis=0)
-        cv2.imshow(WINDOW_NAME, img)
-
-        key = cv2.waitKey(1)
-        if key & 0xFF == ord('q') or key == 27:  # exit
-            controlfunc.ledoff()
+        #Handles the webcam UI, displaying current gesture, frame rate, and checking if user wants to quit or exit or enter full screen
+        checker = image_ui_handler(img, gesture, current_time, categories, WINDOW_NAME, full_screen)
+        if checker[0] == True:
             break
-        elif key == ord('F') or key == ord('f'):  # full screen
-            print('Changing full screen option!')
-            full_screen = not full_screen
-            if full_screen:
-                print('Setting FS!!!')
-                cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN,
-                                      cv2.WINDOW_FULLSCREEN)
-            else:
-                cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN,
-                                      cv2.WINDOW_NORMAL)
+        full_screen = checker[1]
 
-
-        if t is None:
-            t = time.time()
-        else:
-            nt = time.time()
-            index += 1
-            t = nt
 
     cap.release()
     cv2.destroyAllWindows()
-    exit
-
-main()
+    exit()
